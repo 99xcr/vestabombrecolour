@@ -3,6 +3,7 @@ local Players = game:GetService("Players")
 local AssetService = game:GetService("AssetService")
 local UserInputService = game:GetService("UserInputService")
 local RunService = game:GetService("RunService")
+local GuiService = game:GetService("GuiService")
 
 local ENV = (getgenv and getgenv()) or _G
 if ENV.__MMV_BombRecolor then
@@ -48,6 +49,7 @@ local RETIRE_DELAY = 2 -- seconds before a replaced custom-colour image is destr
 local RAINBOW_SAT, RAINBOW_VAL = 0.9, 0.85
 local RAINBOW_BANDS = 1 -- how many full hue cycles run across the texture diagonal (uncalibrated: UV layout unknown)
 local STAR_COUNT = 36
+local LIVE_APPLY_INTERVAL = 0.25 -- seconds between live bomb updates while dragging in the hue box (0 = apply on release only)
 local SLICE_BUDGET = 0.008 -- seconds of background work (scan / texture prep) per frame before yielding
 
 local KIND_BY_TEXTURE = {}
@@ -479,6 +481,31 @@ local function applyTint(inst, rec, colour)
 	end
 end
 
+-- puts one tracked bomb back to the original look (texture / mesh scale / colour), keeps it tracked
+local function restoreRec(inst, rec)
+	pcall(function()
+		if rec.isMeshPart then
+			if rec.original then
+				inst.TextureContent = rec.original
+			end
+			if rec.origColor then
+				inst.Color = rec.origColor
+			end
+		else
+			if rec.overlay then
+				rec.overlay:Destroy()
+			end
+			if rec.origScale then
+				inst.Scale = rec.origScale
+			end
+			if rec.origColor and inst.Parent and inst.Parent:IsA("BasePart") then
+				inst.Parent.Color = rec.origColor
+			end
+		end
+	end)
+	rec.overlay, rec.origScale, rec.origColor = nil, nil, nil
+end
+
 local function applyTo(inst)
 	local rec = tracked[inst]
 	if unloaded or not rec or not selected[rec.kind] then
@@ -496,8 +523,14 @@ local function applyTo(inst)
 	repeat
 		rec.dirty = false
 		local colour = selected[rec.kind]
+		if not colour then
+			break
+		end
 		local ok, err = pcall(function()
 			local entry = getImage(rec.kind, colour)
+			if not selected[rec.kind] then
+				return -- reset while the texture was still loading
+			end
 
 			if entry.tintOnly then
 				-- Simple solid-colour tint (works in every executor)
@@ -516,7 +549,11 @@ local function applyTo(inst)
 			else
 				if not (rec.overlay and rec.overlay.Parent) then
 					buildOverlay(inst, rec)
-					entry = getImage(rec.kind, selected[rec.kind] or colour)
+					if not selected[rec.kind] then
+						restoreRec(inst, rec) -- reset while the overlay was being built
+						return
+					end
+					entry = getImage(rec.kind, selected[rec.kind])
 				end
 				if rec.overlay and rec.overlay.Parent then
 					if entry.tintOnly then
@@ -579,12 +616,9 @@ local function applyKind(kind)
 	end
 end
 
--- selects a colour for one bomb type; a replaced custom image is destroyed shortly after
-local function selectColour(kind, colour)
-	local prev = selected[kind]
-	selected[kind] = colour
-	applyKind(kind)
-	if prev and prev.custom and prev.name ~= colour.name then
+-- a replaced custom-colour image is destroyed shortly after (unless it was selected again meanwhile)
+local function retireCustom(kind, prev, colour)
+	if prev and prev.custom and not (colour and prev.name == colour.name) then
 		task.delay(RETIRE_DELAY, function()
 			local key = kind .. ":" .. prev.name
 			local entry = cache[key]
@@ -601,6 +635,14 @@ local function selectColour(kind, colour)
 	end
 end
 
+-- selects a colour for one bomb type
+local function selectColour(kind, colour)
+	local prev = selected[kind]
+	selected[kind] = colour
+	applyKind(kind)
+	retireCustom(kind, prev, colour)
+end
+
 local function applyHex(kind, text)
 	local r, g, b = parseHex(text)
 	if not r then
@@ -608,6 +650,18 @@ local function applyHex(kind, text)
 	end
 	selectColour(kind, makeCustom(r, g, b))
 	return true
+end
+
+-- back to the original bomb for one tab
+local function resetKind(kind)
+	local prev = selected[kind]
+	selected[kind] = nil
+	for inst, rec in pairs(tracked) do
+		if rec.kind == kind then
+			restoreRec(inst, rec)
+		end
+	end
+	retireCustom(kind, prev, nil)
 end
 
 ---------------------------------------------------------------------
@@ -638,8 +692,8 @@ local gui = create("ScreenGui", {
 }, guiParent)
 
 local main = create("Frame", {
-	Size = UDim2.fromOffset(400, 402),
-	Position = UDim2.new(0.5, -200, 0.5, -201),
+	Size = UDim2.fromOffset(260, 460),
+	Position = UDim2.new(0.5, -130, 0.5, -230),
 	BackgroundColor3 = Color3.fromRGB(0, 0, 0),
 	BorderSizePixel = 0,
 	Active = true,
@@ -697,7 +751,7 @@ create("TextLabel", {
 	BackgroundTransparency = 1,
 	Text = "BOMB RECOLOR",
 	Font = Enum.Font.FredokaOne,
-	TextSize = 22,
+	TextSize = 18,
 	TextColor3 = Color3.fromRGB(245, 245, 250),
 	TextXAlignment = Enum.TextXAlignment.Left,
 }, titleBar)
@@ -803,11 +857,11 @@ end)
 local tabButtons = {}
 for i, kind in ipairs(KIND_ORDER) do
 	local b = create("TextButton", {
-		Size = UDim2.fromOffset(185, 34),
-		Position = UDim2.fromOffset(10 + (i - 1) * 195, 48),
+		Size = UDim2.fromOffset(117, 34),
+		Position = UDim2.fromOffset(10 + (i - 1) * 123, 48),
 		Text = KINDS[kind].title,
 		Font = Enum.Font.FredokaOne,
-		TextSize = 16,
+		TextSize = 14,
 		AutoButtonColor = false,
 		BorderSizePixel = 0,
 	}, main)
@@ -817,12 +871,12 @@ end
 
 -- swatches (4 per row; the Gold swatch only shows on the prank bomb tab)
 local grid = create("Frame", {
-	Size = UDim2.fromOffset(380, 154),
-	Position = UDim2.fromOffset(10, 92),
+	Size = UDim2.fromOffset(240, 184),
+	Position = UDim2.fromOffset(10, 90),
 	BackgroundTransparency = 1,
 }, main)
 create("UIGridLayout", {
-	CellSize = UDim2.fromOffset(88, 46),
+	CellSize = UDim2.fromOffset(74, 40),
 	CellPadding = UDim2.fromOffset(9, 8),
 	SortOrder = Enum.SortOrder.LayoutOrder,
 }, grid)
@@ -838,7 +892,7 @@ for i, colour in ipairs(COLOURS) do
 		BackgroundColor3 = c3,
 		Text = colour.rainbow and "" or colour.name:upper(),
 		Font = Enum.Font.FredokaOne,
-		TextSize = 14,
+		TextSize = 13,
 		TextColor3 = lumv > 0.55 and Color3.fromRGB(10, 10, 14) or Color3.fromRGB(250, 250, 255),
 		AutoButtonColor = false,
 		BorderSizePixel = 0,
@@ -860,7 +914,7 @@ for i, colour in ipairs(COLOURS) do
 			BackgroundTransparency = 1,
 			Text = "RAINBOW",
 			Font = Enum.Font.FredokaOne,
-			TextSize = 14,
+			TextSize = 13,
 			TextColor3 = Color3.fromRGB(255, 255, 255),
 			TextStrokeTransparency = 0.4,
 			TextStrokeColor3 = Color3.fromRGB(0, 0, 0),
@@ -884,8 +938,8 @@ end
 -- Hue box: saturation/value square + hue slider (applies when the drag is released)
 ---------------------------------------------------------------------
 local svFrame = create("Frame", {
-	Size = UDim2.fromOffset(380, 100),
-	Position = UDim2.fromOffset(10, 256),
+	Size = UDim2.fromOffset(240, 90),
+	Position = UDim2.fromOffset(10, 284),
 	BackgroundColor3 = Color3.fromRGB(255, 0, 0),
 	BorderSizePixel = 0,
 	Active = true,
@@ -936,8 +990,8 @@ create("UIStroke", { Color = Color3.fromRGB(0, 0, 0), Thickness = 2 }, svCursor)
 
 -- hue slider: red, yellow, green, cyan, blue, purple/pink, back to red
 local hueBar = create("Frame", {
-	Size = UDim2.fromOffset(344, 22),
-	Position = UDim2.fromOffset(10, 366),
+	Size = UDim2.fromOffset(204, 22),
+	Position = UDim2.fromOffset(10, 384),
 	BackgroundColor3 = Color3.fromRGB(255, 255, 255),
 	BorderSizePixel = 0,
 	Active = true,
@@ -959,12 +1013,30 @@ create("UIStroke", { Color = Color3.fromRGB(0, 0, 0), Thickness = 1.5 }, hueCurs
 
 local previewChip = create("Frame", {
 	Size = UDim2.fromOffset(28, 22),
-	Position = UDim2.fromOffset(362, 366),
+	Position = UDim2.fromOffset(222, 384),
 	BackgroundColor3 = Color3.fromRGB(255, 0, 0),
 	BorderSizePixel = 0,
 }, main)
 create("UICorner", { CornerRadius = UDim.new(0, 6) }, previewChip)
 create("UIStroke", { Color = Color3.fromRGB(80, 80, 95), Thickness = 1.5 }, previewChip)
+
+local resetBtn = create("TextButton", {
+	Size = UDim2.fromOffset(240, 30),
+	Position = UDim2.fromOffset(10, 416),
+	BackgroundColor3 = Color3.fromRGB(28, 28, 36),
+	Text = "RESET TO DEFAULT",
+	Font = Enum.Font.FredokaOne,
+	TextSize = 14,
+	TextColor3 = Color3.fromRGB(235, 235, 245),
+	AutoButtonColor = true,
+	BorderSizePixel = 0,
+}, main)
+create("UICorner", { CornerRadius = UDim.new(0, 10) }, resetBtn)
+create("UIStroke", {
+	ApplyStrokeMode = Enum.ApplyStrokeMode.Border,
+	Color = Color3.fromRGB(60, 60, 75),
+	Thickness = 1,
+}, resetBtn)
 
 local function updatePickerVisuals()
 	local r, g, b = hsvToRgb(pickerHue, 1, 1)
@@ -994,28 +1066,67 @@ local function isPress(input)
 	return input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch
 end
 
+-- Input positions and AbsolutePosition can differ by the top-bar inset depending on where the executor parents the GUI.
+-- A press that reached the frame proves the cursor is inside it, so the offset is re-measured on every press.
+local inputOffset = Vector2.zero
+local function calibrate(frame, pos)
+	local ap, sz = frame.AbsolutePosition, frame.AbsoluteSize
+	local inset = GuiService:GetGuiInset()
+	local candidates = { Vector2.zero, Vector2.new(0, inset.Y), Vector2.new(0, -inset.Y), inset, -inset }
+	for _, off in ipairs(candidates) do
+		local x, y = pos.X + off.X, pos.Y + off.Y
+		if x >= ap.X - 2 and x <= ap.X + sz.X + 2 and y >= ap.Y - 2 and y <= ap.Y + sz.Y + 2 then
+			inputOffset = off
+			return
+		end
+	end
+	inputOffset = Vector2.zero
+end
+
+local function fractionIn(frame, pos)
+	local ap, sz = frame.AbsolutePosition, frame.AbsoluteSize
+	return math.clamp((pos.X + inputOffset.X - ap.X) / math.max(sz.X, 1), 0, 1),
+		math.clamp((pos.Y + inputOffset.Y - ap.Y) / math.max(sz.Y, 1), 0, 1)
+end
+
 local function handleSV(pos)
-	local absPos, absSize = svFrame.AbsolutePosition, svFrame.AbsoluteSize
-	pickerSat = math.clamp((pos.X - absPos.X) / absSize.X, 0, 1)
-	pickerVal = 1 - math.clamp((pos.Y - absPos.Y) / absSize.Y, 0, 1)
+	local fx, fy = fractionIn(svFrame, pos)
+	pickerSat, pickerVal = fx, 1 - fy
 	updatePickerVisuals()
 end
 
 local function handleHue(pos)
-	local absPos, absSize = hueBar.AbsolutePosition, hueBar.AbsoluteSize
-	pickerHue = math.clamp((pos.X - absPos.X) / absSize.X, 0, 1)
+	local fx = fractionIn(hueBar, pos)
+	pickerHue = fx
+	-- on white/grey/black the hue would be invisible, so lift saturation/brightness until the slider shows a colour
+	if pickerSat < 0.35 then
+		pickerSat = 0.9
+	end
+	if pickerVal < 0.35 then
+		pickerVal = 0.9
+	end
 	updatePickerVisuals()
+end
+
+local lastLiveApply = 0
+local function liveApply()
+	if LIVE_APPLY_INTERVAL > 0 and os.clock() - lastLiveApply >= LIVE_APPLY_INTERVAL then
+		lastLiveApply = os.clock()
+		applyPickerColour()
+	end
 end
 
 local pickerDrag = nil -- "sv" | "hue" while a press is held on the hue box
 connect(svFrame.InputBegan, function(input)
 	if isPress(input) then
+		calibrate(svFrame, input.Position)
 		pickerDrag = "sv"
 		handleSV(input.Position)
 	end
 end)
 connect(hueBar.InputBegan, function(input)
 	if isPress(input) then
+		calibrate(hueBar, input.Position)
 		pickerDrag = "hue"
 		handleHue(input.Position)
 	end
@@ -1030,12 +1141,13 @@ connect(UserInputService.InputChanged, function(input)
 		else
 			handleHue(input.Position)
 		end
+		liveApply()
 	end
 end)
 connect(UserInputService.InputEnded, function(input)
 	if pickerDrag and isPress(input) then
 		pickerDrag = nil
-		applyPickerColour()
+		applyPickerColour() -- final colour on release
 	end
 end)
 
@@ -1064,6 +1176,11 @@ for kind, b in pairs(tabButtons) do
 		refreshUI()
 	end)
 end
+
+connect(resetBtn.MouseButton1Click, function()
+	resetKind(activeKind)
+	refreshUI()
+end)
 
 connect(minBtn.MouseButton1Click, function()
 	setMinimised(true)
@@ -1138,6 +1255,10 @@ connect(closeBtn.MouseButton1Click, unload)
 
 ENV.__MMV_BombRecolor = {
 	Unload = unload,
+	Reset = function(kind) -- debug helper: back to the original bomb for "Gold" or "Fake"
+		resetKind(kind)
+		refreshUI()
+	end,
 	Select = function(kind, name) -- debug helper: a colour name, or a hex string
 		if name:sub(1, 1) == "#" then
 			local ok = applyHex(kind, name)
